@@ -153,6 +153,7 @@ if [ -f "$_OMMEGA_IDENTITY" ]; then
   # verified_boot_hash），vold 的 verity 判断看 ro.boot.veritymode，不看这个，所以
   # 不存在影响 FBE 解锁的问题。晚写了证书里就只能是真机值，面板上设的伪装 hash 白设。
   _id_set ro.boot.vbmeta.digest "$(_id_get vbmeta_digest)"
+  [ -n "$(getprop ro.boot.vbmeta.public_key_digest 2>/dev/null)" ] && _id_set ro.boot.vbmeta.public_key_digest "$(_id_get vbmeta_public_key_digest)"
 fi
 mkdir -p "$TARGET_DIR"
 # 0771 而不是 0770：目录属主是 keystore:keystore，SOTER 宿主（uid 1000）既不是
@@ -401,7 +402,7 @@ mask_enabled() {
   if [ -f "$TARGET_CONF" ]; then
     # 主键本身也要进匹配列表（me_name 不是 me_pat 的一员，以前这里只拼 $@ 漏过自己）
     me_pat=$(printf '%s|' "$me_name" "$@")
-    me_pat=${me_pat%|}
+    me_pat=${me_pat%?}
     me_value=$(grep -iE "^[[:space:]]*(${me_pat})[[:space:]]*:" "$TARGET_CONF" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
     case "$me_value" in
       1|true|yes|on) me_enabled=true ;;
@@ -422,7 +423,9 @@ mask_enabled() {
 }
 
 OMMEGA_MASK_DEFAULT=0 mask_enabled hide_strongbox hide_strongbox_keystore && mask_sb=1 || mask_sb=0
-OMMEGA_MASK_DEFAULT=0 mask_enabled hide_device_ids hide_device_id_attestation && mask_ids=1 || mask_ids=0
+# Device ID attestation filtering is enforced in KeyMint TA so Play Store / GMS
+# still observe FEATURE_DEVICE_ID_ATTESTATION while other apps receive CannotAttestIds.
+mask_ids=0
 
 # 老版本把过能力声明 XML（以及更早的 whiteout）放进模块的 system/ 里。现在完全不走那条路：
 # 留着这个目录只会让 metamodule 的 auto 模式继续把 ommega 当成“有 system 文件的模块”纳管，

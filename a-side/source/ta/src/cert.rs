@@ -302,6 +302,7 @@ pub(crate) struct RemoteDeviceIdentity {
     /// AuthorizationList 里的 `bootPatchlevel`（719，YYYYMMDD）。
     /// A 端算本地证书的 719 用的是本机 boot 镜像日期，跟 B 的不一样就会像 A14/S06 那样对上。
     pub boot_patchlevel: Option<i64>,
+    pub has_module_hash: bool,
 }
 
 /// 从远端叶子证书里抽出上面那套身份。解不开就返回 `None`（不阻断生成）。
@@ -320,6 +321,13 @@ pub(crate) fn parse_remote_device_identity(cert_der: &[u8]) -> Option<RemoteDevi
         } else {
             &sw.ids
         };
+        let has_module_hash = hw.module_hash.is_some()
+            || sw.module_hash.is_some()
+            || hw
+                .auths
+                .iter()
+                .chain(sw.auths.iter())
+                .any(|p| matches!(p, KeyParam::ModuleHash(_)));
         RemoteDeviceIdentity {
             brand: ids.brand.as_ref().map(|v| v.to_vec()),
             device: ids.device.as_ref().map(|v| v.to_vec()),
@@ -331,6 +339,7 @@ pub(crate) fn parse_remote_device_identity(cert_der: &[u8]) -> Option<RemoteDevi
             device_locked: None,
             verified_boot_state: None,
             boot_patchlevel: None,
+            has_module_hash,
         }
     };
     let mut identity = pick(&att.hw_enforced, &att.sw_enforced);

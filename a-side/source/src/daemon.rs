@@ -367,14 +367,8 @@ fn sync_remote_identity() {
     let Ok(identity) = fs::read_to_string(REMOTE_IDENTITY) else {
         return;
     };
-    // 面板「伪装参数」里手写过身份就以面板为准。
-    if fs::read_to_string(PROPS_CONF)
-        .ok()
-        .is_some_and(|text| config_value(&text, "ro.product.model").is_some())
-    {
-        lock_down_boot_state();
-        return;
-    }
+    let props_conf_text = fs::read_to_string(PROPS_CONF).unwrap_or_default();
+    let model_pinned = config_value(&props_conf_text, "ro.product.model").is_some();
 
     let applied_text = fs::read_to_string(REMOTE_IDENTITY_APPLIED).unwrap_or_default();
     let mut applied: Vec<(String, String)> = applied_text
@@ -394,15 +388,30 @@ fn sync_remote_identity() {
         "model",
         "serial",
         "vbmeta_digest",
+        "vbmeta_public_key_digest",
     ] {
+        if model_pinned
+            && matches!(
+                key,
+                "brand" | "device" | "product" | "manufacturer" | "model" | "serial"
+            )
+        {
+            continue;
+        }
         let Some(value) = identity_value(&identity, key) else {
             continue;
         };
-        if applied.iter().any(|(k, v)| k == key && v == value) {
-            continue;
-        }
         if let Some(prop) = identity_prop(key) {
-            // 没写进去就别记账，下一拍还要再试。
+            if config_value(&props_conf_text, prop).is_some() {
+                continue;
+            }
+            if key == "vbmeta_public_key_digest" && resetprop::read_string_property(prop).is_none()
+            {
+                continue;
+            }
+            if applied.iter().any(|(k, v)| k == key && v == value) {
+                continue;
+            }
             if !set_prop(prop, value) {
                 continue;
             }
@@ -481,6 +490,7 @@ fn identity_prop(key: &str) -> Option<&'static str> {
         "model" => "ro.product.model",
         "serial" => "ro.serialno",
         "vbmeta_digest" => "ro.boot.vbmeta.digest",
+        "vbmeta_public_key_digest" => "ro.boot.vbmeta.public_key_digest",
         _ => return None,
     })
 }

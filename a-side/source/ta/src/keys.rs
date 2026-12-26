@@ -562,10 +562,18 @@ impl crate::KeyMintTa {
         // `remote_attestation_ids`）。不带的话中继铸出来的叶子里没有 710..717，
         // 检查方直接报「Device Properties 返回异常」。
         if needs_attestation_ids(params) {
-            let ids = self
-                .get_attestation_ids()
-                .ok_or_else(|| km_err!(CannotAttestIds, "no attestation IDs provisioned"))?;
-            remote_params.attestation_ids = remote_attestation_ids(params, &ids)?;
+            let is_play = attestation_app_is_play_vending(app_id);
+            if device_ids_hidden_in_config() && !is_play {
+                return Err(km_err!(CannotAttestIds, "device ID attestation disabled"));
+            }
+            if is_play {
+                remote_params.attestation_ids = extract_requested_attestation_ids(params)?;
+            } else {
+                let ids = self
+                    .get_attestation_ids()
+                    .ok_or_else(|| km_err!(CannotAttestIds, "no attestation IDs provisioned"))?;
+                remote_params.attestation_ids = remote_attestation_ids(params, &ids)?;
+            }
         }
         // MODULE_HASH（tag 724）：本机软件 keybox 路径由 HAL 在
         // `SetAdditionalAttestationInfo` 里塞进来（见 `keymint_device.rs` 的
@@ -1363,11 +1371,39 @@ fn self_hash_sha256(data: &[u8]) -> Vec<u8> {
 /// 叶子证书对齐说法。文件里只有三条相关：`device_locked`、`verified_boot_state`、
 /// `vbmeta_digest`（TA 出远程链时自己写的）。没文件/没字段就返回 None，
 /// 本机继续用自己的值（本地模式不受影响）。
+fn attestation_app_is_play_vending(app_id_der: &[u8]) -> bool {
+    const ALLOWED: [&[u8]; 2] = [b"com.android.vending", b"com.google.android.gms"];
+    ALLOWED
+        .iter()
+        .any(|pkg| app_id_der.windows(pkg.len()).any(|w| w == *pkg))
+}
+
+fn device_ids_hidden_in_config() -> bool {
+    const CONF_PATH: &str = "/data/misc/ommega/config";
+    let Ok(text) = std::fs::read_to_string(CONF_PATH) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        (key.eq_ignore_ascii_case("hide_device_ids")
+            || key.eq_ignore_ascii_case("hide_device_id_attestation"))
+            && matches!(
+                val.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+    })
+}
+
 fn load_remote_boot_override(fallback: &keymint::BootInfo) -> Option<keymint::BootInfo> {
     let text = remote_identity_text()?;
     let mut locked: Option<i32> = None;
     let mut state: Option<i32> = None;
     let mut digest: Option<Vec<u8>> = None;
+    let mut boot_key: Option<Vec<u8>> = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("device_locked=") {
             locked = v.trim().parse().ok();
@@ -1375,12 +1411,14 @@ fn load_remote_boot_override(fallback: &keymint::BootInfo) -> Option<keymint::Bo
             state = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("vbmeta_digest=") {
             digest = hex_to_bytes(v.trim());
+        } else if let Some(v) = line.strip_prefix("vbmeta_public_key_digest=") {
+            boot_key = hex_to_bytes(v.trim());
         }
     }
     let locked = locked?;
     let state = state?;
     Some(keymint::BootInfo {
-        verified_boot_key: fallback.verified_boot_key.clone(),
+        verified_boot_key: boot_key.unwrap_or_else(|| fallback.verified_boot_key.clone()),
         device_boot_locked: locked != 0,
         verified_boot_state: keymint::VerifiedBootState::try_from(state)
             .unwrap_or(keymint::VerifiedBootState::Unverified),
@@ -1477,6 +1515,13 @@ fn persist_remote_identity(leaf_der: &[u8]) {
     // 里那份解析时拿到的是错位后的值（曾经写出 locked=1 / state=0，
     // 而证书里明明是 0 / 2）。
     if let Ok(Some(rot)) = crate::cert::parse_remote_root_of_trust(leaf_der) {
+        if !rot.verified_boot_key.is_empty() && rot.verified_boot_key.iter().any(|&b| b != 0) {
+            out.push_str("vbmeta_public_key_digest=");
+            for byte in &rot.verified_boot_key {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out.push('\n');
+        }
         out.push_str(if rot.device_locked {
             "device_locked=1\n"
         } else {
@@ -1490,6 +1535,11 @@ fn persist_remote_identity(leaf_der: &[u8]) {
     if let Some(patch) = identity.boot_patchlevel {
         out.push_str(&format!("boot_patchlevel={patch}\n"));
     }
+    out.push_str(if identity.has_module_hash {
+        "has_module_hash=1\n"
+    } else {
+        "has_module_hash=0\n"
+    });
     if out.is_empty() {
         return;
     }
@@ -1561,6 +1611,28 @@ fn extract_remote_attest_params(params: &[KeyParam]) -> device::RemoteAttestPara
 /// `AttestationIds::check_match` 一个口径：调用方上报的值对不上本机真值就回
 /// `CannotAttestIds`，绝不把调用方报的原值写进叶子 —— 拿一个投递的假值去问、
 /// 叶子把假值原样吐回来，是「软件代铸」最明显的特征。
+fn extract_requested_attestation_ids(params: &[KeyParam]) -> Result<Vec<(u32, Vec<u8>)>, Error> {
+    let mut out = Vec::new();
+    for p in params {
+        let (tag, value) = match p {
+            KeyParam::AttestationIdBrand(v) => (710, v.as_slice()),
+            KeyParam::AttestationIdDevice(v) => (711, v.as_slice()),
+            KeyParam::AttestationIdProduct(v) => (712, v.as_slice()),
+            KeyParam::AttestationIdSerial(v) => (713, v.as_slice()),
+            KeyParam::AttestationIdImei(v) => (714, v.as_slice()),
+            KeyParam::AttestationIdMeid(v) => (715, v.as_slice()),
+            KeyParam::AttestationIdManufacturer(v) => (716, v.as_slice()),
+            KeyParam::AttestationIdModel(v) => (717, v.as_slice()),
+            KeyParam::AttestationIdSecondImei(v) => (723, v.as_slice()),
+            _ => continue,
+        };
+        if !value.is_empty() {
+            out.try_push((tag, value.to_vec()))?;
+        }
+    }
+    Ok(out)
+}
+
 fn remote_attestation_ids(
     params: &[KeyParam],
     ids: &crate::AttestationIdInfo,

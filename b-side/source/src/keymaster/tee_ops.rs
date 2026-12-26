@@ -930,10 +930,11 @@ fn build_attestation_params(
         params.push(KeyParam::Purpose(p));
     }
 
-    // Digest set: the app's requested digests plus SHA-256 (the relay always
-    // signs with it). begin() later requests one of these.
+    // Digest set: forward the app's requested digests verbatim (begin() signs
+    // with the exact digest requested by the A-side); default to SHA-256 only
+    // when the caller specified none.
     let mut digests = spec.digests.clone();
-    if !digests.contains(&KmDigest::Sha256) {
+    if digests.is_empty() {
         digests.push(KmDigest::Sha256);
     }
     for d in digests {
@@ -1023,6 +1024,10 @@ fn build_attestation_params(
     // them the minted chain contradicts an auth-bound request (TrustAttestor:
     // `hardware.attestation.user_auth_metadata` / `user_auth_policy`).
     // Authorization tags 已在上面统一下发（`relay_authorization_params`），这里不再重复。
+
+    // Stamp CREATION_DATETIME (tag 701) into softwareEnforced, matching AOSP
+    // keystore2's add_required_parameters so detectors do not flag missing 701.
+    params.push(KeyParam::CreationDatetime(now_date_time()));
 
     // Certificate validity bounds (app-specified or default now / now+10y);
     // real TEEs require NOT_BEFORE/NOT_AFTER (else MISSING_NOT_BEFORE -80).

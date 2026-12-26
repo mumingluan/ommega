@@ -568,10 +568,31 @@ impl KeystoreService {
 
     fn get_supplementary_attestation_info(&self, tag: Tag) -> Result<Vec<u8>> {
         match tag {
-            Tag::MODULE_HASH => crate::global::module_info_bundle()
-                .map(|bundle| bundle.encoded_der.clone())
-                .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
-                .context(err!("MODULE_HASH supplementary info is unavailable")),
+            Tag::MODULE_HASH => {
+                let supported = if crate::remote::remote_enabled() {
+                    std::fs::read_to_string(crate::consts::REMOTE_IDENTITY_STATE)
+                        .ok()
+                        .and_then(|text| {
+                            text.lines().find_map(|line| {
+                                line.strip_prefix("has_module_hash=")
+                                    .map(str::trim)
+                                    .map(str::to_string)
+                            })
+                        })
+                        .is_some_and(|v| v == "1")
+                } else {
+                    crate::plat::keymint_profile::advertised_version(1) >= 400
+                };
+                if !supported {
+                    return Err(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE)).context(err!(
+                        "MODULE_HASH supplementary info is not supported by active KeyMint"
+                    ));
+                }
+                crate::global::module_info_bundle()
+                    .map(|bundle| bundle.encoded_der.clone())
+                    .ok_or(Error::Rc(ResponseCode::INFO_NOT_AVAILABLE))
+                    .context(err!("MODULE_HASH supplementary info is unavailable"))
+            }
             _ => Err(Error::Rc(ResponseCode::INVALID_ARGUMENT)).context(err!(
                 "Tag {tag:?} not supported for getSupplementaryAttestationInfo."
             )),

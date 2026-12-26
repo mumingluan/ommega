@@ -388,9 +388,52 @@ stop_spl_if_unused() {
   echo "[service] live 已关闭，spl_daemon 已停并回基线"
 }
 
+apply_wifi_settings() {
+  echo ommega_wifi > /sys/power/wake_lock 2>/dev/null
+  iw dev wlan0 set power_save off >/dev/null 2>&1
+  wpa_cli -i wlan0 set ps 0 >/dev/null 2>&1
+  [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+  settings put global wifi_sleep_policy 2 >/dev/null 2>&1
+  settings put global wifi_power_save 0 >/dev/null 2>&1
+  settings put global wifi_wakeup_enabled 1 >/dev/null 2>&1
+  settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1
+  settings put global app_standby_enabled 0 >/dev/null 2>&1
+  settings put system deep_sleep_dis_net_type 0 >/dev/null 2>&1
+  settings put system deepsleep_network_disable_state 0 >/dev/null 2>&1
+  settings put system oplus_deepsleep_network_type 0 >/dev/null 2>&1
+  settings put system ultimate_cleanup_switch 0 >/dev/null 2>&1
+  dumpsys deviceidle disable >/dev/null 2>&1
+  cmd wifi set-wifi-enabled enabled >/dev/null 2>&1
+  cmd wifi set-hi-perf-mode enabled >/dev/null 2>&1
+  cmd wifi set-low-latency-mode enabled >/dev/null 2>&1
+  nid=$(cmd wifi status 2>/dev/null | sed -n '/^WifiInfo:/s/.*Net ID: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+  case "$nid" in ''|*[!0-9]*) ;; *) echo "$nid" > "$RUN_DIR/last_wifi_netid" 2>/dev/null ;; esac
+  return 0
+}
+
+keep_wifi_link() {
+  echo ommega_wifi > /sys/power/wake_lock 2>/dev/null
+  iw dev wlan0 set power_save off >/dev/null 2>&1
+  local gw nid
+  gw=$(ip route show default dev wlan0 2>/dev/null | awk '{print $3; exit}')
+  if [ -n "$gw" ] && ping -c 1 -W 2 "$gw" >/dev/null 2>&1; then
+    return 0
+  fi
+  svc wifi enable >/dev/null 2>&1
+  cmd wifi set-wifi-enabled enabled >/dev/null 2>&1
+  nid=$(cat "$RUN_DIR/last_wifi_netid" 2>/dev/null)
+  if [ -n "$nid" ]; then
+    cmd wifi connect-network "$nid" >/dev/null 2>&1
+  fi
+}
+
+apply_wifi_settings >/dev/null 2>&1 || true
+
 (
   # 锁由这个子 shell 拿着，它活多久算多久；主脚本退出不影响它。
   trap 'release_lock' EXIT INT TERM HUP
+  wifi_tick=0
+  wifi_inited=0
   while true; do
     # 每轮都重新导环境：守护进程要能感知 relay.conf 的改动。
     load_relay_env
@@ -416,6 +459,13 @@ stop_spl_if_unused() {
       keep_adbr_watchdog_alive
       keep_spl_alive
       stop_spl_if_unused
+      if [ "$wifi_inited" -eq 0 ] || [ $((wifi_tick % 30)) -eq 0 ]; then
+        apply_wifi_settings && wifi_inited=1
+      fi
+      if [ $((wifi_tick % 2)) -eq 0 ]; then
+        keep_wifi_link
+      fi
+      wifi_tick=$((wifi_tick + 1))
       # 10 秒：这三个检查都会读文件甚至扫 /proc，没必要 2 秒一次
       sleep 10
     done

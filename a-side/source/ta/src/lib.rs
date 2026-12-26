@@ -630,8 +630,10 @@ impl KeyMintTa {
             }
         } else {
             info!("Setting boot_info to {boot_info:?}");
+            let kek_boot_key = kernel_boot_public_key_digest()
+                .unwrap_or_else(|| boot_info.verified_boot_key.clone());
             let rot_info = RootOfTrustInfo {
-                verified_boot_key: boot_info.verified_boot_key.clone(),
+                verified_boot_key: kek_boot_key,
                 device_boot_locked: boot_info.device_boot_locked,
                 verified_boot_state: boot_info.verified_boot_state,
             };
@@ -1502,4 +1504,51 @@ pub fn hardware_auth_token_mac_input(token: &HardwareAuthToken) -> Result<Vec<u8
     result.extend_from_slice(&(token.authenticator_type as i32).to_be_bytes()[..]);
     result.extend_from_slice(&token.timestamp.milliseconds.to_be_bytes()[..]);
     Ok(result)
+}
+
+fn kernel_boot_public_key_digest() -> Option<Vec<u8>> {
+    const KEY: &str = "androidboot.vbmeta.public_key_digest";
+    if let Ok(text) = std::fs::read_to_string("/proc/bootconfig") {
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            if k.trim() == KEY {
+                let raw = v.trim().trim_matches('"');
+                if let Some(bytes) = decode_nonzero_hex32(raw) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/cmdline") {
+        for token in text.split_whitespace() {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            if k == KEY {
+                let raw = v.trim_matches('"');
+                if let Some(bytes) = decode_nonzero_hex32(raw) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_nonzero_hex32(hex_str: &str) -> Option<Vec<u8>> {
+    if hex_str.len() != 64 {
+        return None;
+    }
+    let raw = hex_str.as_bytes();
+    let mut out = Vec::with_capacity(32);
+    let mut i = 0;
+    while i < 64 {
+        let hi = (raw[i] as char).to_digit(16)?;
+        let lo = (raw[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    out.iter().any(|&b| b != 0).then_some(out)
 }
